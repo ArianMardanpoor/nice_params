@@ -2,883 +2,612 @@ package main
 
 import (
 	"bufio"
-	"encoding/json"
+	"context"
 	"flag"
 	"fmt"
-	"io"
-	"net/http"
+	"net/url"
 	"os"
-	"sort"
-	"strconv"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"regexp"
 	"strings"
-	"text/tabwriter"
+	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 )
 
-// --- ANSI Colors & Styles ---
+// ─── ANSI Colors ───────────────────────────────────────────────────────────────
 
 const (
-	Reset     = "\033[0m"
-	Bold      = "\033[1m"
-	Dim       = "\033[2m"
-	Italic    = "\033[3m"
-	Underline = "\033[4m"
-	Blink     = "\033[5m"
-
-	Red     = "\033[1;31m"
-	Green   = "\033[1;32m"
-	Yellow  = "\033[1;33m"
-	Blue    = "\033[1;34m"
-	Magenta = "\033[1;35m"
-	Cyan    = "\033[1;36m"
-	White   = "\033[1;37m"
-
-	DimRed    = "\033[2;31m"
-	DimGreen  = "\033[2;32m"
-	DimYellow = "\033[2;33m"
-	DimCyan   = "\033[2;36m"
-	DimWhite  = "\033[2;37m"
-
-	BgRed   = "\033[41m"
-	BgGreen = "\033[42m"
-	BgBlue  = "\033[44m"
-	BgCyan  = "\033[46m"
+	boldGreen  = "\033[1;32m"
+	boldYellow = "\033[1;33m"
+	boldRed    = "\033[1;31m"
+	boldBlue   = "\033[1;34m"
+	boldCyan   = "\033[1;36m"
+	boldWhite  = "\033[1;37m"
+	dimWhite   = "\033[2;37m"
+	reset      = "\033[0m"
 )
 
-// --- Config ---
+// ─── Regexes ───────────────────────────────────────────────────────────────────
 
 var (
-	apiBaseURL string
-	apiToken   string
-	verbose    bool
-	noColor    bool
-	outputFile string
+	x8ParamRegex = regexp.MustCompile(`(?:GET|POST)\s+\S+\s+%\s+(.+)`)
+	cleanupRegex = regexp.MustCompile(`%+$`)
+	x8FoundRegex = regexp.MustCompile(`\[\+\]\s+(\w[\w\-.]*)`)
+	// characters not safe for filenames
+	unsafeChars = regexp.MustCompile(`[^\w\.\-]`)
 )
 
-func init() {
-	apiBaseURL = os.Getenv("WATCHTOWER_API_URL")
-	if apiBaseURL == "" {
-		apiBaseURL = "http://127.0.0.1:3131/api"
-	}
+// ─── Config ────────────────────────────────────────────────────────────────────
 
-	apiToken = os.Getenv("WATCHTOWER_API_TOKEN")
-	if apiToken == "" {
-		apiToken = "a21uc0lzeTcK"
+type Config struct {
+	URL      string
+	URLFile  string
+	OutDir   string // directory; each URL gets its own file inside
+	Wordlist string
+	Silent   bool
+	KeepTemp bool
+	Threads  int
+	Timeout  int
+	NoX8     bool
+	NoFall   bool
+}
+
+// ─── State ─────────────────────────────────────────────────────────────────────
+
+var (
+	tempFiles []string
+	tempMu    sync.Mutex
+	printMu   sync.Mutex
+)
+
+// ─── Cleanup ───────────────────────────────────────────────────────────────────
+
+func registerTemp(path string) {
+	tempMu.Lock()
+	tempFiles = append(tempFiles, path)
+	tempMu.Unlock()
+}
+
+func cleanup() {
+	tempMu.Lock()
+	defer tempMu.Unlock()
+	for _, f := range tempFiles {
+		os.Remove(f)
 	}
 }
 
-func c(color, text string) string {
-	if noColor {
-		return text
-	}
-	return color + text + Reset
+// ─── Printing ──────────────────────────────────────────────────────────────────
+
+func printf(format string, args ...interface{}) {
+	printMu.Lock()
+	fmt.Printf(format, args...)
+	printMu.Unlock()
 }
 
-// --- Data Structures ---
-
-type SubdomainResponse struct {
-	Total   int      `json:"total"`
-	Page    int      `json:"page"`
-	PerPage int      `json:"per_page"`
-	Data    []string `json:"data"`
-}
-
-type Program struct {
-	Scopes      []string          `json:"scopes"`
-	Outofscopes []string          `json:"outofscopes"`
-	Config      map[string]string `json:"config"`
-	CreatedDate string            `json:"created_date"`
-}
-type ProgramResponse map[string]Program
-
-type LiveResponse struct {
-	Total   int      `json:"total"`
-	Page    int      `json:"page"`
-	PerPage int      `json:"per_page"`
-	Data    []string `json:"data"`
-}
-
-type HTTPResponse struct {
-	Total   int      `json:"total"`
-	Page    int      `json:"page"`
-	PerPage int      `json:"per_page"`
-	Data    []string `json:"data"`
-}
-
-// --- HTTP Client ---
-
-func makeRequest(endpoint string, result interface{}) error {
-	client := &http.Client{Timeout: 20 * time.Second}
-	url := apiBaseURL + endpoint
-
-	if verbose {
-		fmt.Printf("%s-> GET %s%s\n", DimCyan, url, Reset)
-	}
-
-	req, err := http.NewRequest("GET", url, nil)
-	if err != nil {
-		return fmt.Errorf("failed to build request: %w", err)
-	}
-	req.Header.Set("X-API-Token", apiToken)
-	req.Header.Set("User-Agent", "Watchtower-CLI/2.0")
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return fmt.Errorf("connection failed: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode == 401 {
-		return fmt.Errorf("unauthorized - check your API token (WATCHTOWER_API_TOKEN)")
-	}
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("API error [%d]: %s", resp.StatusCode, strings.TrimSpace(string(body)))
-	}
-
-	return json.NewDecoder(resp.Body).Decode(result)
-}
-
-// fetchAllPages fetches all pages for a paginated endpoint and returns all items.
-func fetchAllPages(endpoint string) ([]string, int, error) {
-	var all []string
-	page := 1
-	perPage := 200
-	total := 0
-
-	for {
-		sep := "?"
-		if strings.Contains(endpoint, "?") {
-			sep = "&"
-		}
-		fullEndpoint := fmt.Sprintf("%s%spage=%d&per_page=%d", endpoint, sep, page, perPage)
-
-		var res SubdomainResponse
-		if err := makeRequest(fullEndpoint, &res); err != nil {
-			return nil, 0, err
-		}
-
-		total = res.Total
-		all = append(all, res.Data...)
-
-		if len(all) >= total || len(res.Data) == 0 {
-			break
-		}
-		page++
-	}
-
-	return all, total, nil
-}
-
-// --- Banner ---
+func printInfo(msg string)    { printf("%s[*]%s %s\n", boldBlue, reset, msg) }
+func printSuccess(msg string) { printf("%s[+]%s %s\n", boldGreen, reset, msg) }
+func printWarning(msg string) { printf("%s[!]%s %s\n", boldYellow, reset, msg) }
+func printError(msg string)   { printf("%s[-]%s %s\n", boldRed, reset, msg) }
+func printStep(msg string)    { printf("%s[>]%s %s\n", boldCyan, reset, msg) }
 
 func printBanner() {
-	if noColor {
-		fmt.Println("=== WATCHTOWER CLI v2.0 ===")
-		return
-	}
-	fmt.Println()
-	fmt.Println(Cyan + "  ██╗    ██╗ █████╗ ████████╗ ██████╗██╗  ██╗████████╗ ██████╗ ██╗    ██╗███████╗██████╗ " + Reset)
-	fmt.Println(Cyan + "  ██║    ██║██╔══██╗╚══██╔══╝██╔════╝██║  ██║╚══██╔══╝██╔═══██╗██║    ██║██╔════╝██╔══██╗" + Reset)
-	fmt.Println(Cyan + "  ██║ █╗ ██║███████║   ██║   ██║     ███████║   ██║   ██║   ██║██║ █╗ ██║█████╗  ██████╔╝" + Reset)
-	fmt.Println(Yellow + "  ██║███╗██║██╔══██║   ██║   ██║     ██╔══██║   ██║   ██║   ██║██║███╗██║██╔══╝  ██╔══██╗" + Reset)
-	fmt.Println(Red + "  ╚███╔███╔╝██║  ██║   ██║   ╚██████╗██║  ██║   ██║   ╚██████╔╝╚███╔███╔╝███████╗██║  ██║" + Reset)
-	fmt.Println(DimRed + "   ╚══╝╚══╝ ╚═╝  ╚═╝   ╚═╝    ╚═════╝╚═╝  ╚═╝   ╚═╝    ╚═════╝  ╚══╝╚══╝ ╚══════╝╚═╝  ╚═╝" + Reset)
-	fmt.Printf("  %s Recon Automation & Asset Intelligence Platform  %s  v2.0\n", DimWhite, Reset)
-	fmt.Println()
+	banner := `
+╔══════════════════════════════════════════════════╗
+║          nice_params  —  Parameter Hunter         ║
+║        fallparams  ×  x8  ⟶  max coverage        ║
+╚══════════════════════════════════════════════════╝`
+	printf("%s%s%s\n\n", boldBlue, banner, reset)
 }
 
-// --- Usage ---
-
-func printUsage() {
-	printBanner()
-	fmt.Println(c(Bold+White, "USAGE:"))
-	fmt.Printf("  watchtower %s [global flags]\n\n", c(Cyan, "<command>"))
-
-	fmt.Println(c(Bold+White, "GLOBAL FLAGS:"))
-	fmt.Printf("  %-26s %s\n", c(Yellow, "--verbose"), "Show HTTP request details")
-	fmt.Printf("  %-26s %s\n", c(Yellow, "--no-color"), "Disable terminal colors")
-	fmt.Printf("  %-26s %s\n\n", c(Yellow, "--output <file>"), "Write output to a file")
-
-	fmt.Println(c(Bold+White, "COMMANDS:"))
-	cmds := [][]string{
-		{"health", "", "Check API server health & latency"},
-		{"stats", "", "Global database statistics overview"},
-		{"dashboard", "", "Live summary dashboard"},
-		{"programs", "all", "List all bug bounty programs"},
-		{"programs", "show --name <p>", "Detailed view of a specific program"},
-		{"subdomains", "all [--page N] [--limit N]", "List all discovered subdomains"},
-		{"subdomains", "domain --domain <d>", "Subdomains for a specific root domain"},
-		{"subdomains", "search --query <q>", "Search/grep subdomains by keyword"},
-		{"subdomains", "count", "Count total subdomains only"},
-		{"live", "all", "List all alive assets"},
-		{"live", "fresh", "Alive assets discovered in last 12h"},
-		{"http", "all", "All HTTP/HTTPS probed services"},
-		{"http", "fresh", "New web services discovered in last 12h"},
-		{"watch", "--interval <sec>", "Real-time monitoring console"},
-		{"export", "subdomains|programs --output <f>", "Export data to a file"},
-		{"interactive", "", "Interactive menu mode"},
-	}
-
-	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	for _, cmd := range cmds {
-		fmt.Fprintf(w, "  %s %s\t%s%s%s\n",
-			c(Green, cmd[0]),
-			c(DimCyan, cmd[1]),
-			DimWhite, cmd[2], Reset)
-	}
-	w.Flush()
-	fmt.Println()
-
-	fmt.Println(c(DimWhite, "ENVIRONMENT:"))
-	fmt.Printf("  %-30s %s\n", c(DimYellow, "WATCHTOWER_API_URL"), "API base URL (default: http://127.0.0.1:3131/api)")
-	fmt.Printf("  %-30s %s\n\n", c(DimYellow, "WATCHTOWER_API_TOKEN"), "Authentication token")
+func printSep() {
+	printf("%s%s%s\n", dimWhite, strings.Repeat("─", 50), reset)
 }
 
-// --- Main ---
+// ─── Output File Naming ────────────────────────────────────────────────────────
 
-func main() {
-	// Global flags before subcommand
-	args := os.Args[1:]
-	filtered := args[:0]
-	for i := 0; i < len(args); i++ {
-		switch args[i] {
-		case "--verbose", "-v":
-			verbose = true
-		case "--no-color":
-			noColor = true
-		default:
-			if strings.HasPrefix(args[i], "--output") {
-				if args[i] == "--output" && i+1 < len(args) {
-					outputFile = args[i+1]
-					i++
-				} else if strings.HasPrefix(args[i], "--output=") {
-					outputFile = strings.TrimPrefix(args[i], "--output=")
-				} else {
-					filtered = append(filtered, args[i])
-				}
-			} else {
-				filtered = append(filtered, args[i])
-			}
-		}
-	}
-
-	if len(filtered) == 0 {
-		printUsage()
-		return
-	}
-
-	command := filtered[0]
-	os.Args = append([]string{os.Args[0]}, filtered...)
-
-	switch command {
-	case "health":
-		checkHealth()
-	case "stats":
-		showStats()
-	case "dashboard":
-		showDashboard()
-	case "programs":
-		handlePrograms()
-	case "subdomains":
-		handleSubdomains()
-	case "live":
-		handleLive()
-	case "http":
-		handleHTTP()
-	case "watch":
-		handleWatch()
-	case "export":
-		handleExport()
-	case "interactive", "i":
-		interactiveMode()
-	case "help", "--help", "-h":
-		printUsage()
-	default:
-		fmt.Printf("%s[!] Unknown command: %s%s\n\n", Red, command, Reset)
-		printUsage()
-		os.Exit(1)
-	}
-}
-
-// --- Output Writer ---
-
-var writer io.Writer = os.Stdout
-
-func setupOutput() func() {
-	if outputFile == "" {
-		writer = os.Stdout
-		return func() {}
-	}
-	f, err := os.Create(outputFile)
+// urlToFilename turns https://sub.example.com/path?x=1 → sub.example.com.txt
+// If there's a path, it's appended: sub.example.com_path.txt
+func urlToFilename(rawURL, outDir string) string {
+	parsed, err := url.Parse(rawURL)
 	if err != nil {
-		fmt.Printf("%s[!] Cannot create output file: %v%s\n", Red, err, Reset)
-		os.Exit(1)
+		// fallback: sanitize the whole URL
+		safe := unsafeChars.ReplaceAllString(rawURL, "_")
+		return filepath.Join(outDir, safe+".txt")
 	}
-	writer = io.MultiWriter(os.Stdout, f)
-	fmt.Printf("%s[+] Also writing to: %s%s\n\n", DimGreen, outputFile, Reset)
-	return func() {
-		f.Close()
-		fmt.Printf("\n%s[+] Saved to %s%s\n", Green, outputFile, Reset)
+
+	host := parsed.Hostname()
+	path := strings.Trim(parsed.Path, "/")
+
+	var name string
+	if path == "" {
+		name = host
+	} else {
+		// replace path separators with underscores, keep it short
+		cleanPath := unsafeChars.ReplaceAllString(path, "_")
+		name = host + "_" + cleanPath
 	}
+
+	return filepath.Join(outDir, name+".txt")
 }
 
-// --- Health ---
+// ─── Param Helpers ─────────────────────────────────────────────────────────────
 
-func checkHealth() {
-	fmt.Printf("%s[~] Pinging %s ...%s\n", DimCyan, apiBaseURL, Reset)
-	start := time.Now()
+func cleanParam(p string) string {
+	p = cleanupRegex.ReplaceAllString(p, "")
+	p = strings.ReplaceAll(p, "payload%", "payload")
+	p = strings.TrimSpace(p)
+	return p
+}
 
-	var res map[string]interface{}
-	err := makeRequest("/health", &res)
-	latency := time.Since(start)
-
+func readParams(filename string) ([]string, error) {
+	content, err := os.ReadFile(filename)
 	if err != nil {
-		fmt.Printf("%s[X] OFFLINE%s - %v\n", Red, Reset, err)
-		fmt.Printf("    %sAPI URL:%s %s\n", DimWhite, Reset, apiBaseURL)
-		os.Exit(1)
-		return
+		return nil, err
 	}
-
-	latencyColor := Green
-	if latency > 500*time.Millisecond {
-		latencyColor = Yellow
+	seen := make(map[string]bool)
+	var out []string
+	sc := bufio.NewScanner(strings.NewReader(string(content)))
+	for sc.Scan() {
+		p := cleanParam(sc.Text())
+		if p != "" && !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
 	}
-	if latency > 2*time.Second {
-		latencyColor = Red
-	}
-
-	fmt.Printf("%s[+] ONLINE%s\n", Green, Reset)
-	fmt.Printf("    %sTimestamp:%s %v\n", DimWhite, Reset, res["timestamp"])
-	fmt.Printf("    %sLatency:  %s %s%v%s\n", DimWhite, Reset, latencyColor, latency.Round(time.Millisecond), Reset)
-	fmt.Printf("    %sEndpoint: %s %s\n", DimWhite, Reset, apiBaseURL)
+	return out, nil
 }
 
-// --- Stats ---
-
-func showStats() {
-	type stat struct {
-		label string
-		value string
-		color string
+func writeParams(filename string, params []string) error {
+	f, err := os.Create(filename)
+	if err != nil {
+		return err
 	}
-	stats := []stat{}
-
-	var programs ProgramResponse
-	if err := makeRequest("/programs/all", &programs); err == nil {
-		stats = append(stats, stat{"Programs", strconv.Itoa(len(programs)), Magenta})
+	defer f.Close()
+	w := bufio.NewWriter(f)
+	for _, p := range params {
+		fmt.Fprintln(w, p)
 	}
-
-	var subdomains SubdomainResponse
-	if err := makeRequest("/subdomains/all?page=1&per_page=1", &subdomains); err == nil {
-		stats = append(stats, stat{"Subdomains", fmt.Sprintf("%d", subdomains.Total), Yellow})
-	}
-
-	var live LiveResponse
-	if err := makeRequest("/lives/all?page=1&per_page=1", &live); err == nil {
-		stats = append(stats, stat{"Live Assets", fmt.Sprintf("%d", live.Total), Green})
-	}
-
-	var http HTTPResponse
-	if err := makeRequest("/http/all?page=1&per_page=1", &http); err == nil {
-		stats = append(stats, stat{"Web Services (12h)", fmt.Sprintf("%d", http.Total), Cyan})
-	}
-
-	var freshLive LiveResponse
-	if err := makeRequest("/live/fresh", &freshLive); err == nil {
-		stats = append(stats, stat{"New Live (12h)", fmt.Sprintf("%d", freshLive.Total), Blue})
-	}
-
-	var freshHTTP HTTPResponse
-	if err := makeRequest("/http/fresh", &freshHTTP); err == nil {
-		stats = append(stats, stat{"New HTTP (12h)", fmt.Sprintf("%d", freshHTTP.Total), Blue})
-	}
-
-	fmt.Println()
-	fmt.Println(c(Cyan, "  +--------------------------------------------------+"))
-	fmt.Println(c(Cyan, "  |") + c(Bold+White, "        [WATCHTOWER STATS]               ") + c(Cyan, "|"))
-	fmt.Println(c(Cyan, "  +--------------------------------------------------+"))
-	for _, s := range stats {
-		label := fmt.Sprintf("%-22s", s.label)
-		fmt.Printf(c(Cyan, "  |")+"  %s  %s%-10s%s  "+c(Cyan, "|")+"\n",
-			c(DimWhite, label), s.color, s.value, Reset)
-	}
-	fmt.Printf(c(Cyan, "  |")+"  %s  %s%-10s%s  "+c(Cyan, "|")+"\n",
-		c(DimWhite, fmt.Sprintf("%-22s", "Updated at")),
-		DimWhite,
-		time.Now().Format("15:04:05"),
-		Reset)
-	fmt.Println(c(Cyan, "  +--------------------------------------------------+"))
-	fmt.Println()
+	return w.Flush()
 }
 
-// --- Dashboard ---
+// writeURLParamFile writes params to a per-URL output file, deduplicating against
+// anything already in it (safe to call multiple times).
+var fileMu sync.Mutex
 
-func showDashboard() {
-	printBanner()
-	showStats()
+func writeURLParamFile(outFile string, newParams []string) (int, error) {
+	fileMu.Lock()
+	defer fileMu.Unlock()
+
+	existing, _ := readParams(outFile)
+	seen := make(map[string]bool, len(existing))
+	for _, p := range existing {
+		seen[p] = true
+	}
+
+	var fresh []string
+	for _, p := range newParams {
+		p = cleanParam(p)
+		if p != "" && !seen[p] {
+			seen[p] = true
+			fresh = append(fresh, p)
+			existing = append(existing, p)
+		}
+	}
+
+	if len(fresh) == 0 {
+		return 0, nil
+	}
+
+	// Append fresh ones
+	f, err := os.OpenFile(outFile, os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0644)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+	for _, p := range fresh {
+		fmt.Fprintln(f, p)
+	}
+	return len(fresh), nil
 }
 
-// --- Programs ---
+// ─── Command Runners ───────────────────────────────────────────────────────────
 
-func handlePrograms() {
-	if len(os.Args) < 3 {
-		fmt.Println("Usage: watchtower programs [all|show]")
-		return
-	}
-	defer setupOutput()()
-
-	switch os.Args[2] {
-	case "all":
-		var programs ProgramResponse
-		if err := makeRequest("/programs/all", &programs); err != nil {
-			fmt.Printf("%s[X] %v%s\n", Red, err, Reset)
-			return
-		}
-
-		// Sort program names
-		names := make([]string, 0, len(programs))
-		for name := range programs {
-			names = append(names, name)
-		}
-		sort.Strings(names)
-
-		fmt.Printf("\n%s Programs: %d total%s\n\n", c(Bold+White, ""), len(programs), Reset)
-		w := tabwriter.NewWriter(writer, 0, 0, 3, ' ', 0)
-		fmt.Fprintln(w, c(Bold+Underline+White, "PROGRAM")+"\t"+
-			c(Bold+Underline+White, "SCOPES")+"\t"+
-			c(Bold+Underline+White, "OUT OF SCOPE")+"\t"+
-			c(Bold+Underline+White, "CREATED"))
-
-		for _, name := range names {
-			p := programs[name]
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\n",
-				c(Green, name),
-				c(Yellow, strconv.Itoa(len(p.Scopes))),
-				c(DimRed, strconv.Itoa(len(p.Outofscopes))),
-				c(DimWhite, p.CreatedDate))
-		}
-		w.Flush()
-
-	case "show":
-		showCmd := flag.NewFlagSet("programs show", flag.ExitOnError)
-		progName := showCmd.String("name", "", "Program name")
-		_ = showCmd.Parse(os.Args[3:])
-
-		if *progName == "" {
-			fmt.Println(c(Red, "[!] --name flag required"))
-			return
-		}
-
-		var programs ProgramResponse
-		if err := makeRequest("/programs/all", &programs); err != nil {
-			fmt.Printf("%s[X] %v%s\n", Red, err, Reset)
-			return
-		}
-
-		prog, exists := programs[*progName]
-		if !exists {
-			// Fuzzy suggest
-			fmt.Printf("%s[X] Program '%s' not found.%s\n", Red, *progName, Reset)
-			fmt.Println(c(DimWhite, "\nDid you mean one of these?"))
-			for name := range programs {
-				if strings.Contains(strings.ToLower(name), strings.ToLower(*progName)) {
-					fmt.Printf("  -> %s\n", c(Cyan, name))
-				}
-			}
-			return
-		}
-
-		fmt.Printf("\n%s[+] %s%s\n", Bold+White, *progName, Reset)
-		fmt.Println(c(Cyan, strings.Repeat("-", 50)))
-
-		fmt.Printf("\n%s In-Scope (%d):%s\n", Green, len(prog.Scopes), Reset)
-		for _, s := range prog.Scopes {
-			fmt.Printf("  %s %s\n", c(DimGreen, ">"), s)
-		}
-
-		if len(prog.Outofscopes) > 0 {
-			fmt.Printf("\n%s Out-of-Scope (%d):%s\n", Red, len(prog.Outofscopes), Reset)
-			for _, s := range prog.Outofscopes {
-				fmt.Printf("  %s %s\n", c(DimRed, "x"), c(DimWhite, s))
-			}
-		}
-
-		if len(prog.Config) > 0 {
-			fmt.Printf("\n%s Config:%s\n", Yellow, Reset)
-			for k, v := range prog.Config {
-				fmt.Printf("  %-20s %s\n", c(DimYellow, k+":"), v)
-			}
-		}
-
-		fmt.Printf("\n  %s Created: %s%s\n\n", DimWhite, prog.CreatedDate, Reset)
-	}
+func runWithTimeout(ctx context.Context, name string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	out, err := cmd.CombinedOutput()
+	return string(out), err
 }
 
-// --- Subdomains ---
+func runSilentWithTimeout(ctx context.Context, name string, args ...string) error {
+	cmd := exec.CommandContext(ctx, name, args...)
+	return cmd.Run()
+}
 
-func handleSubdomains() {
-	if len(os.Args) < 3 {
-		fmt.Println("Usage: watchtower subdomains [all|domain|search|count]")
-		return
+// ─── fallparams ────────────────────────────────────────────────────────────────
+
+func runFallparams(ctx context.Context, rawURL, tmpParamFile string, silent bool) ([]string, error) {
+	if !silent {
+		printStep(fmt.Sprintf("fallparams → %s", rawURL))
 	}
 
-	subCmd := os.Args[2]
-	defer setupOutput()()
+	var err error
+	if silent {
+		err = runSilentWithTimeout(ctx, "fallparams", "-u", rawURL, "--silent")
+	} else {
+		_, err = runWithTimeout(ctx, "fallparams", "-u", rawURL, "--silent")
+	}
 
-	switch subCmd {
-	case "all":
-		allCmd := flag.NewFlagSet("subdomains all", flag.ExitOnError)
-		page := allCmd.Int("page", 0, "Page number (0 = all pages)")
-		limit := allCmd.Int("limit", 50, "Results per page")
-		_ = allCmd.Parse(os.Args[3:])
+	const fallOut = "parameters.txt"
+	var params []string
 
-		if *page == 0 {
-			// Fetch ALL pages
-			spinner("Fetching all subdomains")
-			items, total, err := fetchAllPages("/subdomains/all")
-			clearLine()
-			if err != nil {
-				fmt.Printf("%s[X] %v%s\n", Red, err, Reset)
-				return
-			}
-			fmt.Printf("%s[+] Total: %d subdomains%s\n\n", Green, total, Reset)
-			for _, sd := range items {
-				fmt.Fprintln(writer, sd)
-			}
+	if _, statErr := os.Stat(fallOut); statErr == nil {
+		params, _ = readParams(fallOut)
+		if fallOut != tmpParamFile {
+			content, _ := os.ReadFile(fallOut)
+			os.WriteFile(tmpParamFile, content, 0644) //nolint
+			os.Remove(fallOut)
+		}
+	}
+
+	if err != nil && !silent {
+		printWarning(fmt.Sprintf("fallparams returned non-zero: %v", err))
+	}
+
+	if !silent {
+		if len(params) > 0 {
+			printSuccess(fmt.Sprintf("fallparams: %d params → %s", len(params), strings.Join(params, ", ")))
 		} else {
-			endpoint := fmt.Sprintf("/subdomains/all?page=%d&per_page=%d", *page, *limit)
-			var res SubdomainResponse
-			if err := makeRequest(endpoint, &res); err != nil {
-				fmt.Printf("%s[X] %v%s\n", Red, err, Reset)
-				return
-			}
-			fmt.Printf("%s[+] Page %d | Showing %d of %d%s\n\n", Green, *page, len(res.Data), res.Total, Reset)
-			for _, sd := range res.Data {
-				fmt.Fprintln(writer, sd)
-			}
+			printInfo("fallparams: no params found")
 		}
-
-	case "domain":
-		domCmd := flag.NewFlagSet("subdomains domain", flag.ExitOnError)
-		domain := domCmd.String("domain", "", "Root domain to filter by")
-		all := domCmd.Bool("all", false, "Fetch all pages")
-		_ = domCmd.Parse(os.Args[3:])
-
-		if *domain == "" {
-			fmt.Println(c(Red, "[!] --domain flag required"))
-			return
-		}
-
-		endpoint := fmt.Sprintf("/subdomains/%s", *domain)
-
-		if *all {
-			spinner("Fetching all subdomains for " + *domain)
-			items, total, err := fetchAllPages(endpoint)
-			clearLine()
-			if err != nil {
-				fmt.Printf("%s[X] %v%s\n", Red, err, Reset)
-				return
-			}
-			fmt.Printf("\n%s[+] %s%s - %s%d found%s\n\n", Green, *domain, Reset, Yellow, total, Reset)
-			for _, sd := range items {
-				fmt.Fprintln(writer, sd)
-			}
-		} else {
-			var res SubdomainResponse
-			if err := makeRequest(endpoint+"?page=1&per_page=100", &res); err != nil {
-				fmt.Printf("%s[X] %v%s\n", Red, err, Reset)
-				return
-			}
-			fmt.Printf("\n%s[+] %s%s - %s%d found%s (showing %d)\n\n",
-				Green, *domain, Reset, Yellow, res.Total, Reset, len(res.Data))
-			for _, sd := range res.Data {
-				fmt.Fprintln(writer, sd)
-			}
-			if res.Total > len(res.Data) {
-				fmt.Printf("\n%s[!] Use --all flag to fetch all %d results%s\n", Yellow, res.Total, Reset)
-			}
-		}
-
-	case "search":
-		searchCmd := flag.NewFlagSet("subdomains search", flag.ExitOnError)
-		query := searchCmd.String("query", "", "Search keyword")
-		_ = searchCmd.Parse(os.Args[3:])
-
-		if *query == "" {
-			fmt.Println(c(Red, "[!] --query flag required"))
-			return
-		}
-
-		spinner("Fetching all subdomains to search")
-		items, total, err := fetchAllPages("/subdomains/all")
-		clearLine()
-		if err != nil {
-			fmt.Printf("%s[X] %v%s\n", Red, err, Reset)
-			return
-		}
-
-		q := strings.ToLower(*query)
-		var matches []string
-		for _, sd := range items {
-			if strings.Contains(strings.ToLower(sd), q) {
-				matches = append(matches, sd)
-			}
-		}
-
-		fmt.Printf("\n%s Search: \"%s\"%s - %s%d matches%s of %d total\n\n",
-			Cyan, *query, Reset, Yellow, len(matches), Reset, total)
-		for _, sd := range matches {
-			// Highlight the match
-			idx := strings.Index(strings.ToLower(sd), q)
-			if idx >= 0 && !noColor {
-				highlighted := sd[:idx] + Red + sd[idx:idx+len(*query)] + Reset + sd[idx+len(*query):]
-				fmt.Fprintln(writer, highlighted)
-			} else {
-				fmt.Fprintln(writer, sd)
-			}
-		}
-
-	case "count":
-		var res SubdomainResponse
-		if err := makeRequest("/subdomains/all?page=1&per_page=1", &res); err != nil {
-			fmt.Printf("%s[X] %v%s\n", Red, err, Reset)
-			return
-		}
-		fmt.Printf("%s%d%s\n", Yellow, res.Total, Reset)
 	}
+	return params, nil
 }
 
-// --- Live ---
+// ─── x8 ───────────────────────────────────────────────────────────────────────
 
-func handleLive() {
-	if len(os.Args) < 3 {
-		fmt.Println("Usage: watchtower live [all|fresh]")
-		return
-	}
-	defer setupOutput()()
+func extractX8Params(content string) []string {
+	seen := make(map[string]bool)
+	var out []string
 
-	subCmd := os.Args[2]
-	endpoint := "/lives/all"
-	label := "ALL"
-	if subCmd == "fresh" {
-		endpoint = "/live/fresh"
-		label = "FRESH (last 12h)"
-	}
-
-	var res LiveResponse
-	if err := makeRequest(endpoint, &res); err != nil {
-		fmt.Printf("%s[X] %v%s\n", Red, err, Reset)
-		return
-	}
-
-	fmt.Printf("\n%s[+] Live Assets [%s]%s - %s%d total%s\n\n", Green, label, Reset, Yellow, res.Total, Reset)
-	for _, host := range res.Data {
-		fmt.Fprintf(writer, "  %s %s\n", c(DimGreen, ">"), host)
-	}
-}
-
-// --- HTTP ---
-
-func handleHTTP() {
-	if len(os.Args) < 3 {
-		fmt.Println("Usage: watchtower http [all|fresh]")
-		return
-	}
-	defer setupOutput()()
-
-	subCmd := os.Args[2]
-	endpoint := "/http/all"
-	label := "ALL"
-	if subCmd == "fresh" {
-		endpoint = "/http/fresh"
-		label = "FRESH (last 12h)"
-	}
-
-	var res HTTPResponse
-	if err := makeRequest(endpoint, &res); err != nil {
-		fmt.Printf("%s[X] %v%s\n", Red, err, Reset)
-		return
-	}
-
-	fmt.Printf("\n%s[*] Web Services [%s]%s - %s%d total%s\n\n", Cyan, label, Reset, Yellow, res.Total, Reset)
-
-	for _, url := range res.Data {
-		prefix := c(DimGreen, ">")
-		if strings.HasPrefix(url, "https://") {
-			prefix = c(Green, "[S]")
-		} else if strings.HasPrefix(url, "http://") {
-			prefix = c(Yellow, "[H]")
+	addParam := func(p string) {
+		p = cleanParam(p)
+		if p != "" && !seen[p] {
+			seen[p] = true
+			out = append(out, p)
 		}
-		fmt.Fprintf(writer, "  %s %s\n", prefix, url)
 	}
+
+	sc := bufio.NewScanner(strings.NewReader(content))
+	for sc.Scan() {
+		line := sc.Text()
+		if m := x8ParamRegex.FindStringSubmatch(line); len(m) > 1 {
+			for _, part := range strings.Split(m[1], ",") {
+				addParam(strings.TrimSpace(part))
+			}
+			continue
+		}
+		if m := x8FoundRegex.FindStringSubmatch(line); len(m) > 1 {
+			addParam(m[1])
+		}
+	}
+	return out
 }
 
-// --- Watch ---
-
-func handleWatch() {
-	watchCmd := flag.NewFlagSet("watch", flag.ExitOnError)
-	interval := watchCmd.Int("interval", 10, "Refresh interval in seconds")
-	_ = watchCmd.Parse(os.Args[2:])
-
-	fmt.Printf("%s[*] Starting live monitor (interval: %ds) - press Ctrl+C to stop%s\n", Yellow, *interval, Reset)
-	time.Sleep(800 * time.Millisecond)
-
-	iteration := 0
-	for {
-		clearScreen()
-		printBanner()
-		fmt.Printf("%s  Iteration #%d  |  Next refresh in %ds  |  %s%s\n\n",
-			DimCyan, iteration+1, *interval, time.Now().Format("Mon 15:04:05"), Reset)
-		showStats()
-		iteration++
-		time.Sleep(time.Duration(*interval) * time.Second)
-	}
-}
-
-// --- Export ---
-
-func handleExport() {
-	if len(os.Args) < 3 {
-		fmt.Println("Usage: watchtower export [subdomains|programs] --output <file>")
-		return
-	}
-	target := os.Args[2]
-
-	exportCmd := flag.NewFlagSet("export", flag.ExitOnError)
-	output := exportCmd.String("output", "", "Output file path")
-	_ = exportCmd.Parse(os.Args[3:])
-
-	if *output == "" {
-		// Auto-generate filename
-		*output = fmt.Sprintf("watchtower_%s_%s.txt", target, time.Now().Format("20060102_150405"))
-		fmt.Printf("%s[~] No --output given, using: %s%s\n", DimCyan, *output, Reset)
+func runX8(ctx context.Context, rawURL, wordlist, tmpParamFile string, silent bool) ([]string, error) {
+	if !silent {
+		printStep(fmt.Sprintf("x8 → %s", rawURL))
 	}
 
-	f, err := os.Create(*output)
+	if _, err := os.Stat(wordlist); os.IsNotExist(err) {
+		return nil, fmt.Errorf("wordlist not found: %s", wordlist)
+	}
+
+	tmpFile := filepath.Join(os.TempDir(), fmt.Sprintf("x8_%d_%d.txt", os.Getpid(), time.Now().UnixNano()))
+	registerTemp(tmpFile)
+
+	args := []string{"-u", rawURL, "-w", wordlist, "-X", "GET", "POST", "-o", tmpFile}
+
+	var err error
+	if silent {
+		err = runSilentWithTimeout(ctx, "x8", args...)
+	} else {
+		_, err = runWithTimeout(ctx, "x8", args...)
+	}
+
 	if err != nil {
-		fmt.Printf("%s[X] Cannot create file: %v%s\n", Red, err, Reset)
-		return
+		if _, statErr := os.Stat(tmpFile); os.IsNotExist(statErr) {
+			return nil, fmt.Errorf("x8 failed and produced no output: %v", err)
+		}
+		if !silent {
+			printWarning(fmt.Sprintf("x8 exited non-zero (%v), still checking output...", err))
+		}
+	}
+
+	content, readErr := os.ReadFile(tmpFile)
+	if readErr != nil {
+		return nil, fmt.Errorf("failed to read x8 output: %v", readErr)
+	}
+
+	params := extractX8Params(string(content))
+
+	if !silent {
+		if len(params) > 0 {
+			printSuccess(fmt.Sprintf("x8: %d params → %s", len(params), strings.Join(params, ", ")))
+		} else {
+			printInfo("x8: no params found")
+		}
+	}
+	return params, nil
+}
+
+// ─── URL Processor ─────────────────────────────────────────────────────────────
+
+type Result struct {
+	URL     string
+	OutFile string // the per-URL output file
+	Params  []string
+	Err     error
+}
+
+func processURL(ctx context.Context, rawURL string, cfg *Config) Result {
+	if !strings.HasPrefix(rawURL, "http://") && !strings.HasPrefix(rawURL, "https://") {
+		return Result{URL: rawURL, Err: fmt.Errorf("invalid URL (must start with http:// or https://)")}
+	}
+
+	outFile := urlToFilename(rawURL, cfg.OutDir)
+
+	// Temp file used internally by fallparams/x8 during this run
+	tmpParam := filepath.Join(os.TempDir(), fmt.Sprintf("nice_params_%d_%d.txt", os.Getpid(), time.Now().UnixNano()))
+	registerTemp(tmpParam)
+	os.WriteFile(tmpParam, []byte{}, 0644) //nolint
+
+	toolCtx, cancel := context.WithTimeout(ctx, time.Duration(cfg.Timeout)*time.Second)
+	defer cancel()
+
+	var allParams []string
+	seen := make(map[string]bool)
+
+	add := func(params []string) {
+		for _, p := range params {
+			if !seen[p] {
+				seen[p] = true
+				allParams = append(allParams, p)
+			}
+		}
+	}
+
+	if !cfg.NoFall {
+		params, _ := runFallparams(toolCtx, rawURL, tmpParam, cfg.Silent)
+		add(params)
+	}
+
+	if !cfg.NoX8 {
+		params, err := runX8(toolCtx, rawURL, cfg.Wordlist, tmpParam, cfg.Silent)
+		if err != nil && !cfg.Silent {
+			printError(fmt.Sprintf("x8: %v", err))
+		}
+		add(params)
+	}
+
+	return Result{URL: rawURL, OutFile: outFile, Params: allParams}
+}
+
+// ─── Multi-URL with worker pool ────────────────────────────────────────────────
+
+func processURLFile(ctx context.Context, cfg *Config) error {
+	f, err := os.Open(cfg.URLFile)
+	if err != nil {
+		return fmt.Errorf("cannot open URL file: %v", err)
 	}
 	defer f.Close()
 
-	switch target {
-	case "subdomains":
-		spinner("Fetching all subdomains")
-		items, total, err := fetchAllPages("/subdomains/all")
-		clearLine()
-		if err != nil {
-			fmt.Printf("%s[X] %v%s\n", Red, err, Reset)
-			return
-		}
-		bw := bufio.NewWriter(f)
-		for _, sd := range items {
-			fmt.Fprintln(bw, sd)
-		}
-		bw.Flush()
-		fmt.Printf("%s[+] Exported %d subdomains -> %s%s\n", Green, total, *output, Reset)
-
-	case "programs":
-		var programs ProgramResponse
-		if err := makeRequest("/programs/all", &programs); err != nil {
-			fmt.Printf("%s[X] %v%s\n", Red, err, Reset)
-			return
-		}
-		bw := bufio.NewWriter(f)
-		for name, p := range programs {
-			fmt.Fprintf(bw, "# %s\n", name)
-			fmt.Fprintf(bw, "## Scopes (%d)\n", len(p.Scopes))
-			for _, s := range p.Scopes {
-				fmt.Fprintf(bw, "  %s\n", s)
-			}
-			if len(p.Outofscopes) > 0 {
-				fmt.Fprintf(bw, "## Out of Scope (%d)\n", len(p.Outofscopes))
-				for _, s := range p.Outofscopes {
-					fmt.Fprintf(bw, "  %s\n", s)
-				}
-			}
-			fmt.Fprintf(bw, "## Created: %s\n\n", p.CreatedDate)
-		}
-		bw.Flush()
-		fmt.Printf("%s[+] Exported %d programs -> %s%s\n", Green, len(programs), *output, Reset)
-
-	default:
-		fmt.Printf("%s[!] Unknown export target: %s%s\n", Red, target, Reset)
-	}
-}
-
-// --- Interactive Mode ---
-
-func interactiveMode() {
-	printBanner()
-	fmt.Println(c(Bold+White, "  [I] Interactive Mode - type 'help' or 'quit'\n"))
-
-	scanner := bufio.NewScanner(os.Stdin)
-	for {
-		fmt.Printf("%s watchtower%s > %s", Cyan, DimWhite, Reset)
-		if !scanner.Scan() {
-			break
-		}
-		input := strings.TrimSpace(scanner.Text())
-		if input == "" {
+	var urls []string
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		u := strings.TrimSpace(sc.Text())
+		if u == "" || strings.HasPrefix(u, "#") {
 			continue
 		}
-		parts := strings.Fields(input)
-		switch parts[0] {
-		case "quit", "exit", "q":
-			fmt.Println(c(DimCyan, "\n  Goodbye.\n"))
-			return
-		case "help":
-			printUsage()
-		case "health":
-			os.Args = []string{"watchtower", "health"}
-			checkHealth()
-		case "stats":
-			showStats()
-		case "dashboard":
-			showDashboard()
-		case "clear", "cls":
-			clearScreen()
-		default:
-			// Reconstruct and dispatch
-			os.Args = append([]string{"watchtower"}, parts...)
-			command := parts[0]
-			switch command {
-			case "programs":
-				handlePrograms()
-			case "subdomains":
-				handleSubdomains()
-			case "live":
-				handleLive()
-			case "http":
-				handleHTTP()
-			case "export":
-				handleExport()
-			default:
-				fmt.Printf("%s[!] Unknown: %s - try 'help'%s\n", Red, input, Reset)
+		if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
+			u = "https://" + u
+		}
+		urls = append(urls, u)
+	}
+	if err := sc.Err(); err != nil {
+		return fmt.Errorf("reading URL file: %v", err)
+	}
+	if len(urls) == 0 {
+		return fmt.Errorf("no valid URLs found in %s", cfg.URLFile)
+	}
+
+	if !cfg.Silent {
+		printInfo(fmt.Sprintf("Loaded %d URLs — %d worker(s) — output dir: %s", len(urls), cfg.Threads, cfg.OutDir))
+		printSep()
+	}
+
+	jobs := make(chan string, len(urls))
+	results := make(chan Result, len(urls))
+	var successCount int64
+
+	var wg sync.WaitGroup
+	for i := 0; i < cfg.Threads; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for u := range jobs {
+				results <- processURL(ctx, u, cfg)
 			}
+		}()
+	}
+
+	for _, u := range urls {
+		jobs <- u
+	}
+	close(jobs)
+
+	go func() {
+		wg.Wait()
+		close(results)
+	}()
+
+	processed := 0
+	for res := range results {
+		processed++
+		if !cfg.Silent {
+			printSep()
+			printf("%s[%d/%d]%s %s\n", boldWhite, processed, len(urls), reset, res.URL)
+		}
+		if res.Err != nil {
+			if !cfg.Silent {
+				printError(res.Err.Error())
+			}
+			continue
+		}
+
+		atomic.AddInt64(&successCount, 1)
+
+		if len(res.Params) > 0 {
+			added, _ := writeURLParamFile(res.OutFile, res.Params)
+			if !cfg.Silent {
+				printf("    %s→%s %s\n", boldCyan, reset, res.OutFile)
+				if added > 0 {
+					printSuccess(fmt.Sprintf("%d unique params saved", added))
+				}
+			}
+		} else if !cfg.Silent {
+			printInfo("no params found")
 		}
 	}
+
+	if !cfg.Silent {
+		printSep()
+		printf("\n")
+		printSuccess(fmt.Sprintf("Done! %d/%d URLs succeeded", successCount, len(urls)))
+		printSuccess(fmt.Sprintf("Results in: %s/", cfg.OutDir))
+	}
+	return nil
 }
 
-// --- Helpers ---
+// ─── Main ──────────────────────────────────────────────────────────────────────
 
-func clearScreen() {
-	fmt.Print("\033[H\033[2J")
-}
+func main() {
+	cfg := &Config{}
 
-func clearLine() {
-	fmt.Print("\r\033[K")
-}
+	flag.StringVar(&cfg.URL, "u", "", "Target URL (single)")
+	flag.StringVar(&cfg.URL, "url", "", "Target URL (single, alias)")
+	flag.StringVar(&cfg.URLFile, "f", "", "File with list of URLs (one per line)")
+	flag.StringVar(&cfg.URLFile, "file", "", "File with list of URLs (alias)")
+	flag.StringVar(&cfg.OutDir, "d", "params_out", "Output directory (one .txt file per URL)")
+	flag.StringVar(&cfg.OutDir, "dir", "params_out", "Output directory (alias)")
+	flag.StringVar(&cfg.Wordlist, "w", "", "Wordlist for x8 (default: ~/wordlist/param.txt)")
+	flag.BoolVar(&cfg.Silent, "silent", false, "No terminal output (machine-friendly)")
+	flag.BoolVar(&cfg.KeepTemp, "keep-temp", false, "Keep temporary files after exit")
+	flag.IntVar(&cfg.Threads, "t", 5, "Concurrent workers (for -f mode)")
+	flag.IntVar(&cfg.Timeout, "timeout", 300, "Per-tool timeout in seconds")
+	flag.BoolVar(&cfg.NoX8, "no-x8", false, "Skip x8 (fallparams only)")
+	flag.BoolVar(&cfg.NoFall, "no-fall", false, "Skip fallparams (x8 only)")
 
-func spinner(msg string) {
-	frames := []string{"|", "/", "-", "\\"}
-	go func() {
-		i := 0
-		for {
-			fmt.Printf("\r%s %s%s %s%s", Cyan, frames[i%len(frames)], Reset, DimWhite+msg+Reset, "  ")
-			time.Sleep(80 * time.Millisecond)
-			i++
+	flag.Usage = func() {
+		printBanner()
+		printf("%sUsage:%s\n", boldYellow, reset)
+		printf("  nice_params -u <URL>                        Single URL\n")
+		printf("  nice_params -f <file>                       Bulk URLs from file\n")
+		printf("  nice_params -u <URL> -w <wordlist>          Custom wordlist for x8\n")
+		printf("  nice_params -u <URL> -d results/            Custom output directory\n")
+		printf("  nice_params -f urls.txt -t 10               10 concurrent workers\n")
+		printf("  nice_params -u <URL> --no-x8                fallparams only\n")
+		printf("  nice_params -u <URL> --no-fall              x8 only\n\n")
+		printf("%sOutput:%s\n", boldYellow, reset)
+		printf("  Each URL gets its own file: <dir>/<host>.txt\n")
+		printf("  Example: https://api.example.com/v1 → params_out/api.example.com_v1.txt\n\n")
+		printf("%sFlags:%s\n", boldYellow, reset)
+		flag.PrintDefaults()
+	}
+
+	flag.Parse()
+
+	// Default wordlist
+	if cfg.Wordlist == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			printError("cannot determine home directory")
+			os.Exit(1)
 		}
+		cfg.Wordlist = filepath.Join(home, "wordlist", "param.txt")
+	}
+
+	// Validation
+	if cfg.URL == "" && cfg.URLFile == "" {
+		printError("specify -u <URL> or -f <file>")
+		flag.Usage()
+		os.Exit(1)
+	}
+	if cfg.URL != "" && cfg.URLFile != "" {
+		printError("use either -u or -f, not both")
+		os.Exit(1)
+	}
+	if cfg.Threads < 1 {
+		cfg.Threads = 1
+	}
+
+	// Ensure output directory exists
+	if err := os.MkdirAll(cfg.OutDir, 0755); err != nil {
+		printError(fmt.Sprintf("cannot create output dir %s: %v", cfg.OutDir, err))
+		os.Exit(1)
+	}
+
+	// Graceful shutdown
+	ctx, cancel := context.WithCancel(context.Background())
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-sigCh
+		if !cfg.Silent {
+			printf("\n%s[!]%s Interrupted — cleaning up…\n", boldYellow, reset)
+		}
+		cancel()
 	}()
+
+	if !cfg.KeepTemp {
+		defer cleanup()
+	}
+
+	if !cfg.Silent {
+		printBanner()
+	}
+
+	// ── Single URL ──
+	if cfg.URL != "" {
+		res := processURL(ctx, cfg.URL, cfg)
+		if res.Err != nil {
+			printError(res.Err.Error())
+			os.Exit(1)
+		}
+
+		if len(res.Params) > 0 {
+			added, _ := writeURLParamFile(res.OutFile, res.Params)
+			if !cfg.Silent {
+				printSep()
+				printSuccess(fmt.Sprintf("Found %d unique params", added))
+				printSuccess(fmt.Sprintf("Params: %s", strings.Join(res.Params, ", ")))
+				printSuccess(fmt.Sprintf("Saved to: %s", res.OutFile))
+			}
+		} else if !cfg.Silent {
+			printSep()
+			printInfo("No params found")
+		}
+		return
+	}
+
+	// ── URL File ──
+	if cfg.URLFile != "" {
+		if err := processURLFile(ctx, cfg); err != nil {
+			printError(err.Error())
+			os.Exit(1)
+		}
+	}
 }
